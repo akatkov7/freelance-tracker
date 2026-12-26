@@ -870,12 +870,42 @@ def _record_hours(record):
         return 0.0
 
 
+def _billed_backfill(rec, day, cycle):
+    """True for a backfill part whose work was billed before `cycle` began,
+    even though its shift is on a day inside it. `day` is the work day.
+
+    Closed-month work lands on whatever day was free, so billing a period can
+    leave its last backfill shifts dated after the cutoff.
+    """
+    if not cycle or rec.get("matched_by") != "backfill" or not day:
+        return False
+    cutoff = getattr(cycle, "cutoff", None)
+    if cutoff is not None:
+        try:
+            return _parse(rec["start"]) < cutoff
+        except (KeyError, TypeError, ValueError):
+            pass
+    return date.fromisoformat(day) < cycle[0]
+
+
+def _billed_shift_minutes(state, cycle):
+    """{shift id: minutes} of backfilled work billed before `cycle` began."""
+    minutes = {}
+    for record in ((state or {}).get("pushed") or {}).values():
+        for rec in (record, record.get("rest") or {}):
+            if _billed_backfill(rec, rec.get("day") or record.get("day"), cycle):
+                for shift_id, part in (rec.get("shift_minutes") or {}).items():
+                    minutes[str(shift_id)] = minutes.get(str(shift_id), 0) + part
+    return minutes
+
+
 def pushed_hours_by_month(state, cycle=None):
     """Hours the ledger has put in Gusto (pushed or adopted), per cap period
     (`period_key`: the calendar month, or the billing cycle).
 
     Each Gusto shift counts once, even if an older ledger recorded two
-    overlapping Toggl entries against the same shift.
+    overlapping Toggl entries against the same shift. Backfilled work that was
+    billed before the cycle stays in its shift's calendar month.
     """
     totals = {}
     seen = set()
@@ -891,7 +921,8 @@ def pushed_hours_by_month(state, cycle=None):
                     at = _parse(rec["start"])
                 except (TypeError, ValueError):
                     at = None
-            month = period_key(day, cycle, at=at)
+            billed = _billed_backfill(rec, rec.get("day") or record.get("day"), cycle)
+            month = period_key(day, None if billed else cycle, at=at)
             shift = rec.get("shift_id") if rec.get("matched_by") != "backfill" else None
             if shift:
                 if str(shift) in seen:
@@ -901,9 +932,14 @@ def pushed_hours_by_month(state, cycle=None):
     return totals
 
 
-def gusto_hours_by_month(shifts, cycle=None):
-    """Hours of every Gusto shift (pushed by the app or entered by hand) per cap period."""
+def gusto_hours_by_month(shifts, cycle=None, state=None):
+    """Hours of every Gusto shift (pushed by the app or entered by hand) per cap period.
+
+    With the ledger (`state`), backfilled work billed before the cycle stays
+    in its shift's calendar month, as in `pushed_hours_by_month`.
+    """
     totals = {}
+    billed_minutes = _billed_shift_minutes(state, cycle)
     for shift in shifts or []:
         day = _shift_day(shift)
         if day is None:
@@ -912,8 +948,11 @@ def gusto_hours_by_month(shifts, cycle=None):
             at = _parse(shift["clock_in"])
         except (KeyError, TypeError, ValueError):
             at = None
-        month = period_key(day, cycle, at=at)
-        totals[month] = totals.get(month, 0.0) + _shift_minutes(shift) / 60
+        minutes = _shift_minutes(shift)
+        billed = min(minutes, billed_minutes.get(str(shift.get("id")), 0))
+        for part, month in ((billed, period_key(day)), (minutes - billed, period_key(day, cycle, at=at))):
+            if part:
+                totals[month] = totals.get(month, 0.0) + part / 60
     return totals
 
 
@@ -952,7 +991,7 @@ def apply_cap(plan, state, cap, allow_surplus=False, shifts=None, cycle=None, sp
             month = _item_period(item, cycle)
             used[month] = used.get(month, 0.0) + item["hours"]
     if shifts is not None:
-        for month, hours in gusto_hours_by_month(shifts, cycle).items():
+        for month, hours in gusto_hours_by_month(shifts, cycle, state).items():
             used[month] = max(used.get(month, 0.0), hours)
     full = set()
     to_push, held = [], []

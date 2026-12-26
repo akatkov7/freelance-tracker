@@ -889,13 +889,15 @@ def _billed_backfill(rec, day, cycle):
 
 
 def _billed_shift_minutes(state, cycle):
-    """{shift id: minutes} of backfilled work billed before `cycle` began."""
+    """{shift id: {work month: minutes}} of backfilled work billed before `cycle` began."""
     minutes = {}
     for record in ((state or {}).get("pushed") or {}).values():
         for rec in (record, record.get("rest") or {}):
-            if _billed_backfill(rec, rec.get("day") or record.get("day"), cycle):
+            work_day = rec.get("day") or record.get("day")
+            if _billed_backfill(rec, work_day, cycle):
                 for shift_id, part in (rec.get("shift_minutes") or {}).items():
-                    minutes[str(shift_id)] = minutes.get(str(shift_id), 0) + part
+                    months = minutes.setdefault(str(shift_id), {})
+                    months[period_key(work_day)] = months.get(period_key(work_day), 0) + part
     return minutes
 
 
@@ -905,7 +907,8 @@ def pushed_hours_by_month(state, cycle=None):
 
     Each Gusto shift counts once, even if an older ledger recorded two
     overlapping Toggl entries against the same shift. Backfilled work that was
-    billed before the cycle stays in its shift's calendar month.
+    billed before the cycle counts in the month it was done, not its shift's:
+    a shift's month can be the new cycle itself.
     """
     totals = {}
     seen = set()
@@ -921,8 +924,9 @@ def pushed_hours_by_month(state, cycle=None):
                     at = _parse(rec["start"])
                 except (TypeError, ValueError):
                     at = None
-            billed = _billed_backfill(rec, rec.get("day") or record.get("day"), cycle)
-            month = period_key(day, None if billed else cycle, at=at)
+            work_day = rec.get("day") or record.get("day")
+            billed = _billed_backfill(rec, work_day, cycle)
+            month = period_key(work_day) if billed else period_key(day, cycle, at=at)
             shift = rec.get("shift_id") if rec.get("matched_by") != "backfill" else None
             if shift:
                 if str(shift) in seen:
@@ -935,8 +939,8 @@ def pushed_hours_by_month(state, cycle=None):
 def gusto_hours_by_month(shifts, cycle=None, state=None):
     """Hours of every Gusto shift (pushed by the app or entered by hand) per cap period.
 
-    With the ledger (`state`), backfilled work billed before the cycle stays
-    in its shift's calendar month, as in `pushed_hours_by_month`.
+    With the ledger (`state`), backfilled work billed before the cycle counts
+    in the month it was done, as in `pushed_hours_by_month`.
     """
     totals = {}
     billed_minutes = _billed_shift_minutes(state, cycle)
@@ -949,10 +953,13 @@ def gusto_hours_by_month(shifts, cycle=None, state=None):
         except (KeyError, TypeError, ValueError):
             at = None
         minutes = _shift_minutes(shift)
-        billed = min(minutes, billed_minutes.get(str(shift.get("id")), 0))
-        for part, month in ((billed, period_key(day)), (minutes - billed, period_key(day, cycle, at=at))):
-            if part:
-                totals[month] = totals.get(month, 0.0) + part / 60
+        for month, part in billed_minutes.get(str(shift.get("id")), {}).items():
+            part = min(part, minutes)
+            minutes -= part
+            totals[month] = totals.get(month, 0.0) + part / 60
+        if minutes:
+            month = period_key(day, cycle, at=at)
+            totals[month] = totals.get(month, 0.0) + minutes / 60
     return totals
 
 

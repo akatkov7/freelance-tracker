@@ -1130,17 +1130,33 @@ def test_backfill_already_billed_does_not_use_the_next_cycles_cap():
     cycle = g.billing_cycle(billed)
     period = "2026-11-04..2026-12-31"
 
-    assert g.pushed_hours_by_month(state, cycle) == {"2026-11": 20.0}
-    assert g.gusto_hours_by_month(shifts, cycle, state) == {"2026-11": 20.0}
+    assert g.pushed_hours_by_month(state, cycle) == {"2026-10": 20.0}
+    assert g.gusto_hours_by_month(shifts, cycle, state) == {"2026-10": 20.0}
     # Minutes added to that shift by hand in Gusto are not billed work.
     longer = [dict(s, minutes=s["minutes"] + 60) if s["id"] == record["shift_id"] else s for s in shifts]
-    assert g.gusto_hours_by_month(longer, cycle, state) == {"2026-11": 20.0, period: 1.0}
+    assert g.gusto_hours_by_month(longer, cycle, state) == {"2026-10": 20.0, period: 1.0}
 
     # The new cycle still has its full 20h cap.
     work = [_entry(20 + d, _local(2026, 11, d, 8), 10 * 60, f"day {d}") for d in (9, 10)]
     second, (state, summary) = _run_cycle(billed, work, state=state, existing=shifts)
     assert len(second.added) == 2 and summary["held"] == []
     assert g.pushed_hours_by_month(state, cycle)[period] == 20.0
+
+
+def test_backfill_billed_through_a_month_end_does_not_use_the_next_months_cap():
+    # October's work lands on November days, then October is billed through its
+    # last day: the new cycle is exactly November, the shifts' own month.
+    prefs = {**LBD_PREFS, "gusto_backfill_unworked_days": True}
+    first, (state, _) = _run_cycle(prefs, _cycle_entries()[:3])
+    shifts = _as_gusto(first)
+    assert {s["date"][:7] for s in shifts} == {"2026-11"}
+    billed = {**prefs, "projects": {"Acme": {**LBD_PREFS["projects"]["Acme"],
+                                             "last_billed_date": "2026-10-31"}}}
+    cycle = g.billing_cycle(billed)
+
+    assert g.period_key(cycle[0], cycle) == "2026-11"
+    assert g.pushed_hours_by_month(state, cycle) == {"2026-10": 20.0}
+    assert g.gusto_hours_by_month(shifts, cycle, state) == {"2026-10": 20.0}
 
 
 def test_keep_entries_whole_holds_the_crossing_entry_uncut():
